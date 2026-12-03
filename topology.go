@@ -310,7 +310,9 @@ func (gf *generationFetcher) tryFetchGenerations() (failed bool) {
 		prevTime = t
 	}
 
-	_ = maybePushFirst()
+	if len(times) > 0 {
+		_ = maybePushFirst()
+	}
 	return failed
 }
 
