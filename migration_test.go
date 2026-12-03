@@ -325,9 +325,9 @@ func TestHybridSourceWhenLookupFails(t *testing.T) {
 
 		tablets.setErr(errors.New("operation timed out"))
 		pushed, failed := fetchRound(gf)
-		if !failed || len(pushed) != 0 {
-			t.Fatalf("round failed=%v, pushed %v; want a failed round to retry",
-				failed, startTimes(pushed))
+		if !failed || gf.fatalErr != nil || len(pushed) != 0 {
+			t.Fatalf("round failed=%v, fatal error %v, pushed %v; want a failed round to retry",
+				failed, gf.fatalErr, startTimes(pushed))
 		}
 	})
 
@@ -554,4 +554,142 @@ func TestHybridSourceRestartedOnTabletsBeforeSwitch(t *testing.T) {
 		now = ts
 		wantPushed(t, mustFetch(t, gf), ts)
 	})
+}
+
+func TestHybridSourceStopsOnMissedBoundary(t *testing.T) {
+	g1 := testBase
+	start := g1.Add(time.Minute)
+
+	wantMissed := func(t *testing.T, gf *generationFetcher) {
+		t.Helper()
+		pushed, failed := fetchRound(gf)
+		if !failed || len(pushed) != 0 {
+			t.Fatalf("round failed=%v, pushed %v; want a failed round", failed, startTimes(pushed))
+		}
+		if !errors.Is(gf.fatalErr, ErrGenerationBoundaryMissed) {
+			t.Fatalf("fatal error = %v, want %v", gf.fatalErr, ErrGenerationBoundaryMissed)
+		}
+	}
+
+	t.Run("vnode generation taken before the switch was visible", func(t *testing.T) {
+		vnodes := newFakeTimeline()
+		vnodes.add(g1, ids("v1"))
+		tablets := newFakeTimeline()
+		now := start
+		hybrid := &generationSourceHybrid{
+			logger: noLogger{}, table: "ks.tbl",
+			tablets: tablets, vnodes: vnodes,
+			now: func() time.Time { return now },
+		}
+		gf := newSteppedFetcher(hybrid, start)
+		wantPushed(t, mustFetch(t, gf), g1)
+
+		g2 := start.Add(2 * time.Minute)
+		vnodes.add(g2, ids("v2"))
+		now = g2
+		wantPushed(t, mustFetch(t, gf), g2)
+
+		tablets.add(epoch, ids("placeholder"))
+		tablets.add(g2.Add(-30*time.Second), ids("t-a"))
+		wantMissed(t, gf)
+	})
+
+	t.Run("vnode generation visible after the switch was taken", func(t *testing.T) {
+		vnodes := newFakeTimeline()
+		vnodes.add(g1, ids("v1"))
+		tablets := newFakeTimeline()
+		tablets.add(epoch, ids("placeholder"))
+		ts := start.Add(2 * time.Minute)
+		tablets.add(ts, ids("t-a"))
+		now := ts
+		hybrid := &generationSourceHybrid{
+			logger: noLogger{}, table: "ks.tbl",
+			tablets: tablets, vnodes: vnodes,
+			now: func() time.Time { return now },
+		}
+		gf := newSteppedFetcher(hybrid, start)
+		wantPushed(t, mustFetch(t, gf), g1, ts)
+
+		vnodes.add(ts.Add(-30*time.Second), ids("v2"))
+		wantMissed(t, gf)
+	})
+
+	// Both the keyspace's schema and its timestamps came from nodes that had
+	// not seen the migration yet.
+	lagged := func(t *testing.T, ts, gInForce time.Time) (*fakeTimeline, *generationFetcher) {
+		t.Helper()
+		vnodes := newFakeTimeline()
+		vnodes.add(g1, ids("v1"))
+		vnodes.add(gInForce, ids("v2"))
+		tablets := newFakeTimeline()
+		hybrid := &generationSourceHybrid{
+			logger: noLogger{}, table: "ks.tbl",
+			tablets: tablets, vnodes: vnodes,
+			now: func() time.Time { return ts.Add(time.Hour) },
+		}
+		gf := newSteppedFetcher(hybrid, gInForce.Add(time.Minute))
+		wantPushed(t, mustFetch(t, gf), gInForce)
+		tablets.add(epoch, ids("placeholder"))
+		tablets.add(ts, ids("t-a"))
+		return tablets, gf
+	}
+
+	t.Run("lagging start took a vnode generation past the switch", func(t *testing.T) {
+		ts := g1.Add(10 * time.Minute)
+		_, gf := lagged(t, ts, ts.Add(5*time.Minute))
+		wantMissed(t, gf)
+	})
+
+	t.Run("lagging start took the vnode generation in force before the switch", func(t *testing.T) {
+		ts := g1.Add(10 * time.Minute)
+		_, gf := lagged(t, ts, ts.Add(-5*time.Minute))
+		wantPushed(t, mustFetch(t, gf), ts)
+	})
+
+	t.Run("table native to tablets", func(t *testing.T) {
+		t1 := g1
+		t3 := g1.Add(20 * time.Minute)
+		tablets := newFakeTimeline()
+		tablets.add(t1, ids("t1"))
+		tablets.add(t3, ids("t3"))
+		hybrid := &generationSourceHybrid{
+			logger: noLogger{}, table: "ks.tbl",
+			tablets: tablets, startedOnTablets: true,
+			now: func() time.Time { return t3.Add(time.Hour) },
+		}
+		gf := newSteppedFetcher(hybrid, start)
+		wantPushed(t, mustFetch(t, gf), t1, t3)
+		// As with the tablets source alone, a stream set that shows up late is not read.
+		tablets.add(g1.Add(10*time.Minute), ids("t2"))
+		wantPushed(t, mustFetch(t, gf))
+	})
+}
+
+func TestHybridSourceIgnoresVnodeFailuresPastSwitch(t *testing.T) {
+	g1 := testBase
+	ts := g1.Add(10 * time.Minute)
+	t2 := ts.Add(10 * time.Minute)
+
+	vnodes := newFakeTimeline()
+	vnodes.add(g1, ids("v1"))
+	tablets := newFakeTimeline()
+	tablets.add(epoch, ids("placeholder"))
+	tablets.add(ts, ids("t-a"))
+	hybrid := &generationSourceHybrid{
+		logger: noLogger{}, table: "ks.tbl",
+		tablets: tablets, vnodes: vnodes,
+		now: func() time.Time { return t2.Add(time.Hour) },
+	}
+	gf := newSteppedFetcher(hybrid, g1.Add(time.Minute))
+
+	vnodes.setErr(errors.New("operation timed out"))
+	if _, failed := fetchRound(gf); !failed {
+		t.Fatal("round did not fail before the switch was taken")
+	}
+	vnodes.setErr(nil)
+	wantPushed(t, mustFetch(t, gf), g1, ts)
+
+	vnodes.setErr(errors.New("operation timed out"))
+	tablets.add(t2, ids("t2-a"))
+	wantPushed(t, mustFetch(t, gf), t2)
 }

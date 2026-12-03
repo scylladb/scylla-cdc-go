@@ -352,3 +352,63 @@ func TestReaderResumesVnodeEraFromSavedProgress(t *testing.T) {
 		}
 	}
 }
+
+func TestReaderRestartedFromLateGenerationSavedAsCurrent(t *testing.T) {
+	now := time.Now().Truncate(time.Millisecond)
+	g1 := now.Add(-5 * time.Minute)
+	// Became visible only after the reader had taken T_s.
+	late := now.Add(-4 * time.Minute)
+	ts := now.Add(-3 * time.Minute)
+	saved := gocql.MinTimeUUID(now.Add(-2 * time.Minute))
+
+	vnodes := newFakeTimeline()
+	vnodes.add(g1, ids("v1"))
+	vnodes.add(late, ids("late"))
+	tablets := newFakeTimeline()
+	tablets.add(epoch, ids("placeholder"))
+	tablets.add(ts, ids("t-a"))
+	hybrid := &generationSourceHybrid{
+		logger: noLogger{}, table: "ks.tbl",
+		tablets: tablets, startedOnTablets: true,
+		newVnodes: func() (generationSource, error) { return vnodes, nil },
+	}
+
+	pm := &generationsProgressManager{saved: map[string]Progress{
+		progressKey(ts, "ks.tbl", StreamID("t-a")): {saved},
+	}}
+	if err := pm.StartGeneration(context.Background(), late); err != nil {
+		t.Fatal(err)
+	}
+	readFrom, err := determineStartTimestamp(context.Background(), &ReaderConfig{ProgressManager: pm, Logger: noLogger{}})
+	if err != nil || !readFrom.Equal(late) {
+		t.Fatalf("start = %v, %v; want the saved generation %v", readFrom, err, late)
+	}
+
+	log := &readerLog{}
+	reader := newMigrationTestReader([]string{"ks.tbl"}, hybrid, readFrom, pm, log, time.Millisecond)
+	pm.onStart = func(gen time.Time) {
+		if gen.Equal(ts) {
+			reader.StopAt(now.Add(-time.Minute))
+		}
+	}
+	if err := runReader(t, reader)(); err != nil {
+		t.Fatalf("Run error = %v", err)
+	}
+
+	if started := pm.startedGenerations(); len(started) != 3 || !started[1].Equal(late) || !started[2].Equal(ts) {
+		t.Fatalf("started generations %v, want %v and %v after the one saved by hand", started, late, ts)
+	}
+	events := log.snapshot()
+	for i, e := range events {
+		if e.kind != "create" {
+			continue
+		}
+		want := gocql.MinTimeUUID(late)
+		if e.gen.Equal(ts) {
+			want = saved
+		}
+		if first, ok := firstQueryAfter(events, i); !ok || first != want {
+			t.Errorf("stream %s first read from %v, want %v", e.stream, first.Time(), want.Time())
+		}
+	}
+}

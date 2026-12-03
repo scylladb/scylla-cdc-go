@@ -1,12 +1,24 @@
 package scyllacdc
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"time"
 
 	"github.com/gocql/gocql"
 )
+
+// ErrGenerationBoundaryMissed is returned by Reader.Run when a generation of
+// a table that is or was being migrated from vnodes to tablets, or the table's
+// switch to tablets, became visible only after the reader had moved past its
+// start. The reader stops instead of skipping the changes after it. The error
+// names the boundary.
+//
+// A reader started again from its saved progress does not read these changes
+// either: save the boundary as the current generation, with
+// ProgressManager.StartGeneration, before starting the reader again.
+var ErrGenerationBoundaryMissed = errors.New("a generation became visible after the reader had moved past its start")
 
 // A table migrated from vnodes to tablets is listed in system.cdc_timestamps
 // with the unix epoch as its first timestamp. Its changes before its next
@@ -45,6 +57,12 @@ type generationSourceHybrid struct {
 	noTimestampsTable bool
 
 	now func() time.Time
+
+	// The boundaries handed out to the fetcher.
+	fetched          map[int64]bool
+	firstFetched     time.Time
+	lastFetched      time.Time
+	lastFetchedVnode time.Time
 }
 
 func nowOr(now func() time.Time) time.Time {
@@ -90,13 +108,12 @@ func (gs *generationSourceHybrid) getGenerationTimes(consistency gocql.Consisten
 
 	var times []time.Time
 	if gs.hasVnodeEra() {
-		vnodes, err := gs.vnodeSource()
+		vnodeTimes, err := gs.vnodeGenerationTimes(consistency)
 		if err != nil {
-			return nil, err
-		}
-		vnodeTimes, err := vnodes.getGenerationTimes(consistency)
-		if err != nil {
-			return nil, err
+			if !gs.isTabletEra(gs.lastFetched) {
+				return nil, err
+			}
+			gs.logger.Printf("reading only the tablet streams of %s, which is past its switch to tablets: reading the vnode generations failed: %s", gs.table, err)
 		}
 		for _, t := range vnodeTimes {
 			if !gs.isTabletEra(t) && (!holdVnodes || !t.After(now)) {
@@ -111,7 +128,33 @@ func (gs *generationSourceHybrid) getGenerationTimes(consistency gocql.Consisten
 			}
 		}
 	}
+	if err := gs.checkNonePassed(times); err != nil {
+		return nil, err
+	}
 	return times, nil
+}
+
+// checkNonePassed fails if the reader took a vnode generation from the switch
+// on, or if a boundary lies between two handed-out ones without having been
+// handed out itself. The fetcher has moved past it and would never push it.
+func (gs *generationSourceHybrid) checkNonePassed(times []time.Time) error {
+	if !gs.listed || !gs.hasVnodeEra() {
+		return nil
+	}
+	if gs.isTabletEra(gs.lastFetchedVnode) {
+		return &fatalSourceError{fmt.Errorf(
+			"%w: the switch of %s to tablets at %v became visible only after the reader took the vnode generation starting at %v; to read the changes from the switch on, save %v as the current generation and start the reader again",
+			ErrGenerationBoundaryMissed, gs.table, gs.switchTime, gs.lastFetchedVnode, gs.switchTime)}
+	}
+	for _, t := range times {
+		if t.After(gs.firstFetched) && t.Before(gs.lastFetched) && !gs.fetched[t.UnixNano()] {
+			return &fatalSourceError{fmt.Errorf(
+				"%w: %s has a generation starting at %v, visible only after the reader took the one starting at %v; to read the changes in it, save %v as the current generation and start the reader again",
+				ErrGenerationBoundaryMissed, gs.table, t, gs.lastFetched, t,
+			)}
+		}
+	}
+	return nil
 }
 
 // observe records a lookup of the table's timestamps and returns them sorted,
@@ -140,14 +183,34 @@ func (gs *generationSourceHybrid) observe(rows []time.Time) []time.Time {
 }
 
 func (gs *generationSourceHybrid) getGeneration(genTime time.Time, consistency gocql.Consistency) ([][]StreamID, error) {
+	var streams [][]StreamID
+	var err error
 	if gs.isTabletEra(genTime) {
-		return gs.tablets.getGeneration(genTime, consistency)
+		streams, err = gs.tablets.getGeneration(genTime, consistency)
+	} else {
+		var vnodes generationSource
+		if vnodes, err = gs.vnodeSource(); err == nil {
+			streams, err = vnodes.getGeneration(genTime, consistency)
+		}
+		if err == nil && genTime.After(gs.lastFetchedVnode) {
+			gs.lastFetchedVnode = genTime
+		}
 	}
-	vnodes, err := gs.vnodeSource()
 	if err != nil {
 		return nil, err
 	}
-	return vnodes.getGeneration(genTime, consistency)
+
+	if gs.fetched == nil {
+		gs.fetched = make(map[int64]bool)
+	}
+	gs.fetched[genTime.UnixNano()] = true
+	if gs.firstFetched.IsZero() || genTime.Before(gs.firstFetched) {
+		gs.firstFetched = genTime
+	}
+	if genTime.After(gs.lastFetched) {
+		gs.lastFetched = genTime
+	}
+	return streams, nil
 }
 
 // maybeUpgrade upgrades the vnode generations in place: the fetcher replaces
@@ -162,6 +225,14 @@ func (gs *generationSourceHybrid) maybeUpgrade() (generationSource, error) {
 	}
 	gs.vnodes = vnodes
 	return gs, nil
+}
+
+func (gs *generationSourceHybrid) vnodeGenerationTimes(consistency gocql.Consistency) ([]time.Time, error) {
+	vnodes, err := gs.vnodeSource()
+	if err != nil {
+		return nil, err
+	}
+	return vnodes.getGenerationTimes(consistency)
 }
 
 func (gs *generationSourceHybrid) vnodeSource() (generationSource, error) {
