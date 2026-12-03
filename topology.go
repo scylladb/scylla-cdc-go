@@ -135,24 +135,62 @@ func chooseGenerationSource(session *gocql.Session, logger Logger, tableNames []
 		anyUsesTablets = anyUsesTablets || tableUsesTablets
 	}
 
-	if anyUsesTablets {
-		if len(tableNames) > 1 {
+	return newGenerationSource(logger, tableNames, anyUsesTablets,
+		func(tableName string) (generationSource, error) {
+			return newGenerationSourceTablets(session, logger, tableName)
+		},
+		func() (generationSource, error) {
+			return chooseVnodeGenerationSource(session, logger)
+		},
+	)
+}
+
+func newGenerationSource(
+	logger Logger,
+	tableNames []string,
+	anyUsesTablets bool,
+	newTablets func(tableName string) (generationSource, error),
+	newVnodes func() (generationSource, error),
+) (generationSource, error) {
+	if len(tableNames) > 1 {
+		if anyUsesTablets {
 			return nil, errors.New("cannot use multiple tables when at least one of them uses tablets-based CDC")
 		}
-		decomposed := strings.SplitN(tableNames[0], ".", 2)
-		if len(decomposed) < 2 {
-			return nil, errors.New("unqualified table name passed to chooseGenerationSource")
-		}
-		keyspace := decomposed[0]
-		table := decomposed[1]
-		return &generationSourceTablets{
-			session:   session,
-			logger:    logger,
-			keyspace:  keyspace,
-			tableName: table,
-		}, nil
+		return newVnodes()
 	}
 
+	tablets, err := newTablets(tableNames[0])
+	if err != nil {
+		return nil, err
+	}
+	hybrid := &generationSourceHybrid{
+		logger:           logger,
+		table:            tableNames[0],
+		tablets:          tablets,
+		startedOnTablets: anyUsesTablets,
+	}
+	if anyUsesTablets {
+		hybrid.newVnodes = newVnodes
+	} else if hybrid.vnodes, err = newVnodes(); err != nil {
+		return nil, err
+	}
+	return hybrid, nil
+}
+
+func newGenerationSourceTablets(session *gocql.Session, logger Logger, tableName string) (generationSource, error) {
+	decomposed := strings.SplitN(tableName, ".", 2)
+	if len(decomposed) < 2 {
+		return nil, errors.New("unqualified table name passed to chooseGenerationSource")
+	}
+	return &generationSourceTablets{
+		session:   session,
+		logger:    logger,
+		keyspace:  decomposed[0],
+		tableName: decomposed[1],
+	}, nil
+}
+
+func chooseVnodeGenerationSource(session *gocql.Session, logger Logger) (generationSource, error) {
 	hasPre4_4, err := isTableInSchema(session, generationsTableNamePre4_4)
 	if err != nil {
 		return nil, err
