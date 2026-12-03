@@ -1,6 +1,8 @@
 package scyllacdc
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -73,4 +75,23 @@ func TestGenerationFetcherPushesFirstGenerationAfterEmptyFetch(t *testing.T) {
 	next := start.Add(10 * time.Minute)
 	times = []time.Time{inForce, next}
 	wantPushed(t, mustFetch(t, gf), inForce, next)
+}
+
+func TestGenerationFetcherStopsOnFatalSourceError(t *testing.T) {
+	stop := errors.New("cannot go on")
+	calls := 0
+	source := &mockGenerationSource{getTimesFn: func(gocql.Consistency) ([]time.Time, error) {
+		calls++
+		return nil, &fatalSourceError{stop}
+	}}
+	gf := newTestGenerationFetcher(time.Millisecond, time.Millisecond, source)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := gf.Run(ctx); !errors.Is(err, stop) {
+		t.Fatalf("Run error = %v, want %v", err, stop)
+	}
+	if calls != 1 {
+		t.Fatalf("fetched the generation times %d times", calls)
+	}
 }

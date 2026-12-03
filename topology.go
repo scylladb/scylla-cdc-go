@@ -80,11 +80,21 @@ type generationFetcher struct {
 
 	consecutiveFetchFailures int
 
+	// Set when the source cannot go on without skipping changes; ends Run.
+	fatalErr error
+
 	fetchPeriod    time.Duration
 	maxFetchPeriod time.Duration
 
 	clusterSizeFunc func() (int, error)
 }
+
+// fatalSourceError is returned by a generation source that cannot go on
+// without skipping changes. It stops the generation fetcher and the reader.
+type fatalSourceError struct{ err error }
+
+func (e *fatalSourceError) Error() string { return e.err.Error() }
+func (e *fatalSourceError) Unwrap() error { return e.err }
 
 func newGenerationFetcher(
 	session *gocql.Session,
@@ -234,6 +244,10 @@ func (gf *generationFetcher) Run(ctx context.Context) error {
 outer:
 	for {
 		failed := gf.tryFetchGenerations()
+		if gf.fatalErr != nil {
+			l.Printf("stopping generation fetcher: %s", gf.fatalErr)
+			return gf.fatalErr
+		}
 
 		var waitDuration time.Duration
 		if failed {
@@ -292,6 +306,10 @@ func (gf *generationFetcher) tryFetchGenerations() (failed bool) {
 	// Fetch some generation times
 	times, err := gf.source.getGenerationTimes(consistency)
 	if err != nil {
+		var fatal *fatalSourceError
+		if errors.As(err, &fatal) {
+			gf.fatalErr = fatal.err
+		}
 		gf.logger.Printf("an error occurred while fetching generation times: %s", err)
 		return true
 	}
