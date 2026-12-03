@@ -41,6 +41,17 @@ type generationSourceHybrid struct {
 	switchTime time.Time
 
 	lookupFailing bool
+	// The last lookup failed because the server has no system.cdc_timestamps.
+	noTimestampsTable bool
+
+	now func() time.Time
+}
+
+func nowOr(now func() time.Time) time.Time {
+	if now != nil {
+		return now()
+	}
+	return time.Now()
 }
 
 func (gs *generationSourceHybrid) hasVnodeEra() bool {
@@ -63,11 +74,19 @@ func (gs *generationSourceHybrid) getGenerationTimes(consistency gocql.Consisten
 			gs.logger.Printf("reading vnode generations for %s, looking it up in %s failed: %s", gs.table, timestampsTableForTablets, err)
 		}
 		gs.lookupFailing = true
+		gs.noTimestampsTable = isTableMissingError(err)
 		rows = nil
 	} else {
 		gs.lookupFailing = false
+		gs.noTimestampsTable = false
 	}
 	tabletTimes := gs.observe(rows)
+
+	// While the switch is unknown or has not started, a boundary is taken
+	// only once it has started.
+	now := nowOr(gs.now)
+	holdVnodes := gs.switchTime.IsZero() && !gs.noTimestampsTable
+	holdTablets := gs.hasVnodeEra() && now.Before(gs.switchTime)
 
 	var times []time.Time
 	if gs.hasVnodeEra() {
@@ -80,14 +99,16 @@ func (gs *generationSourceHybrid) getGenerationTimes(consistency gocql.Consisten
 			return nil, err
 		}
 		for _, t := range vnodeTimes {
-			if !gs.isTabletEra(t) {
+			if !gs.isTabletEra(t) && (!holdVnodes || !t.After(now)) {
 				times = append(times, t)
 			}
 		}
 	}
-	for _, t := range tabletTimes {
-		if gs.isTabletEra(t) {
-			times = append(times, t)
+	if !holdTablets {
+		for _, t := range tabletTimes {
+			if gs.isTabletEra(t) {
+				times = append(times, t)
+			}
 		}
 	}
 	return times, nil

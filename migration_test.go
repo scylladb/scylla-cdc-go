@@ -205,6 +205,7 @@ func TestHybridSourceStartedAfterMigrationBeforeSwitch(t *testing.T) {
 			vnodeLookups++
 			return vnodes, nil
 		},
+		now: func() time.Time { return t2.Add(time.Hour) },
 	}
 	gf := newSteppedFetcher(hybrid, start)
 
@@ -225,6 +226,7 @@ func TestHybridSourceStartedAtOrAfterSwitch(t *testing.T) {
 	ts := g1.Add(20 * time.Minute)
 	g2 := g1.Add(25 * time.Minute)
 	t2 := g1.Add(40 * time.Minute)
+	now := t2.Add(time.Hour)
 
 	newVnodes := func() *fakeTimeline {
 		vnodes := newFakeTimeline()
@@ -244,6 +246,7 @@ func TestHybridSourceStartedAtOrAfterSwitch(t *testing.T) {
 				logger: noLogger{}, table: "ks.tbl",
 				tablets: tablets, startedOnTablets: true,
 				newVnodes: func() (generationSource, error) { return vnodes, nil },
+				now:       func() time.Time { return now },
 			}
 			gf := newSteppedFetcher(hybrid, start)
 			wantPushed(t, mustFetch(t, gf), ts, t2)
@@ -266,6 +269,7 @@ func TestHybridSourceStartedAtOrAfterSwitch(t *testing.T) {
 				t.Fatal("looked for vnode generations")
 				return nil, nil
 			},
+			now: func() time.Time { return now },
 		}
 		gf := newSteppedFetcher(hybrid, ts.Add(-5*time.Minute))
 		wantPushed(t, mustFetch(t, gf), ts, t2)
@@ -279,6 +283,7 @@ func TestHybridSourceStartedAtOrAfterSwitch(t *testing.T) {
 		hybrid := &generationSourceHybrid{
 			logger: noLogger{}, table: "ks.tbl",
 			tablets: tablets, vnodes: vnodes,
+			now: func() time.Time { return now },
 		}
 		gf := newSteppedFetcher(hybrid, g1.Add(time.Minute))
 		wantPushed(t, mustFetch(t, gf), g1, ts)
@@ -302,6 +307,7 @@ func TestHybridSourceWhenLookupFails(t *testing.T) {
 		return tablets, &generationSourceHybrid{
 			logger: noLogger{}, table: "ks.tbl",
 			tablets: tablets, vnodes: vnodes,
+			now: func() time.Time { return start },
 		}
 	}
 
@@ -349,6 +355,7 @@ func TestHybridSourceUpgradesItsVnodeSourceInPlace(t *testing.T) {
 		logger: noLogger{}, table: "ks.tbl",
 		tablets: newFakeTimeline(),
 		vnodes:  &upgradingTimeline{fakeTimeline: old, next: upgraded},
+		now:     func() time.Time { return g1.Add(time.Hour) },
 	}
 	gf := newSteppedFetcher(hybrid, g1.Add(time.Minute))
 	pushed := mustFetch(t, gf)
@@ -357,4 +364,194 @@ func TestHybridSourceUpgradesItsVnodeSourceInPlace(t *testing.T) {
 	}
 	wantPushed(t, pushed, g1)
 	wantStreams(t, pushed[0], ids("new"))
+}
+
+func TestHybridSourceTakesVnodeGenerationsOnceStartedWhileSwitchIsUnknown(t *testing.T) {
+	g1 := testBase
+	start := g1.Add(time.Minute)
+	g2 := start.Add(time.Minute)
+
+	for _, tc := range []struct {
+		name      string
+		lookupErr error
+		want      []time.Time
+	}{
+		{"table not listed", nil, []time.Time{g1}},
+		{"lookup failed", errors.New("operation timed out"), []time.Time{g1}},
+		// A server older than system.cdc_timestamps cannot migrate the table.
+		{"server without system.cdc_timestamps", fmt.Errorf("failed to get timestamps for ks.tbl: %w",
+			&mockRequestError{code: gocql.ErrCodeInvalid, message: "unconfigured table cdc_timestamps"}), []time.Time{g1, g2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vnodes := newFakeTimeline()
+			vnodes.add(g1, ids("v1"))
+			vnodes.add(g2, ids("v2"))
+			tablets := newFakeTimeline()
+			tablets.setErr(tc.lookupErr)
+			hybrid := &generationSourceHybrid{
+				logger: noLogger{}, table: "ks.tbl",
+				tablets: tablets, vnodes: vnodes,
+				now: func() time.Time { return start },
+			}
+			gf := newSteppedFetcher(hybrid, start)
+			wantPushed(t, mustFetch(t, gf), tc.want...)
+		})
+	}
+}
+
+func TestHybridSourceWaitsWhileOnlyEpochRowIsListed(t *testing.T) {
+	g1 := testBase
+	start := g1.Add(5 * time.Minute)
+	ts := g1.Add(30 * time.Minute)
+
+	vnodes := newFakeTimeline()
+	vnodes.add(g1, ids("v1-a", "v1-b"), ids("v1-c"))
+	tablets := newFakeTimeline()
+	now := start
+	hybrid := &generationSourceHybrid{
+		logger: noLogger{}, table: "ks.tbl",
+		tablets: tablets, vnodes: vnodes,
+		now: func() time.Time { return now },
+	}
+	gf := newSteppedFetcher(hybrid, start)
+
+	pushed := mustFetch(t, gf)
+	wantPushed(t, pushed, g1)
+	wantStreams(t, pushed[0], ids("v1-a", "v1-b"), ids("v1-c"))
+
+	tablets.add(epoch, ids("placeholder"))
+	for i := 0; i < 3; i++ {
+		now = now.Add(time.Minute)
+		wantPushed(t, mustFetch(t, gf))
+	}
+	if got := tablets.lookups(); got != 4 {
+		t.Fatalf("looked the table up %d times in 4 rounds", got)
+	}
+
+	// T_s is written about 2*ring_delay+5 s before it starts.
+	now = ts.Add(-65 * time.Second)
+	tablets.add(ts, ids("t-a"), ids("t-b"))
+	wantPushed(t, mustFetch(t, gf))
+
+	now = ts
+	pushed = mustFetch(t, gf)
+	wantPushed(t, pushed, ts)
+	wantStreams(t, pushed[0], ids("t-a"), ids("t-b"))
+	if got := tablets.fetches(); got != 1 {
+		t.Fatalf("read %d stream sets of the table, want only T_s's", got)
+	}
+}
+
+func TestHybridSourceFollowsVnodeGenerationCreatedBeforeSwitch(t *testing.T) {
+	g1 := testBase
+	start := g1.Add(time.Minute)
+
+	type setup struct {
+		vnodes, tablets *fakeTimeline
+		gf              *generationFetcher
+		now             *time.Time
+	}
+	newSetup := func(t *testing.T) setup {
+		t.Helper()
+		vnodes := newFakeTimeline()
+		vnodes.add(g1, ids("v1"))
+		tablets := newFakeTimeline()
+		tablets.add(epoch, ids("placeholder"))
+		now := start
+		hybrid := &generationSourceHybrid{
+			logger: noLogger{}, table: "ks.tbl",
+			tablets: tablets, vnodes: vnodes,
+			now: func() time.Time { return now },
+		}
+		gf := newSteppedFetcher(hybrid, start)
+		wantPushed(t, mustFetch(t, gf), g1)
+		return setup{vnodes, tablets, gf, &now}
+	}
+
+	t.Run("vnode generation visible first", func(t *testing.T) {
+		s := newSetup(t)
+		g2 := start.Add(time.Minute)
+		s.vnodes.add(g2, ids("v2"))
+		wantPushed(t, mustFetch(t, s.gf))
+
+		*s.now = g2
+		pushed := mustFetch(t, s.gf)
+		wantPushed(t, pushed, g2)
+		wantStreams(t, pushed[0], ids("v2"))
+
+		ts := g2.Add(2 * time.Minute)
+		g3 := ts.Add(30 * time.Second)
+		*s.now = ts.Add(-65 * time.Second)
+		s.tablets.add(ts, ids("t-a"))
+		s.vnodes.add(g3, ids("v3"))
+		wantPushed(t, mustFetch(t, s.gf))
+
+		*s.now = ts
+		wantPushed(t, mustFetch(t, s.gf), ts)
+		*s.now = g3.Add(time.Minute)
+		wantPushed(t, mustFetch(t, s.gf))
+	})
+
+	t.Run("switch visible first", func(t *testing.T) {
+		s := newSetup(t)
+		ts := start.Add(65 * time.Second)
+		s.tablets.add(ts, ids("t-a"))
+		wantPushed(t, mustFetch(t, s.gf))
+
+		g2 := start.Add(30 * time.Second)
+		s.vnodes.add(g2, ids("v2"))
+		pushed := mustFetch(t, s.gf)
+		wantPushed(t, pushed, g2)
+		wantStreams(t, pushed[0], ids("v2"))
+
+		*s.now = ts
+		pushed = mustFetch(t, s.gf)
+		wantPushed(t, pushed, ts)
+		wantStreams(t, pushed[0], ids("t-a"))
+	})
+}
+
+func TestHybridSourceRestartedOnTabletsBeforeSwitch(t *testing.T) {
+	g1 := testBase
+	start := g1.Add(5 * time.Minute)
+	g2 := start.Add(time.Minute)
+	ts := start.Add(3 * time.Minute)
+
+	newSource := func(tablets *fakeTimeline, now *time.Time) *generationSourceHybrid {
+		vnodes := newFakeTimeline()
+		vnodes.add(g1, ids("v1"))
+		vnodes.add(g2, ids("v2"))
+		tablets.add(epoch, ids("placeholder"))
+		return &generationSourceHybrid{
+			logger: noLogger{}, table: "ks.tbl",
+			tablets: tablets, startedOnTablets: true,
+			newVnodes: func() (generationSource, error) { return vnodes, nil },
+			now:       func() time.Time { return *now },
+		}
+	}
+
+	t.Run("switch not written yet", func(t *testing.T) {
+		tablets := newFakeTimeline()
+		now := start
+		gf := newSteppedFetcher(newSource(tablets, &now), start)
+		wantPushed(t, mustFetch(t, gf), g1)
+		now = g2
+		wantPushed(t, mustFetch(t, gf), g2)
+
+		tablets.add(ts, ids("t-a"))
+		now = ts.Add(-time.Second)
+		wantPushed(t, mustFetch(t, gf))
+		now = ts
+		wantPushed(t, mustFetch(t, gf), ts)
+	})
+
+	t.Run("switch written, not started", func(t *testing.T) {
+		tablets := newFakeTimeline()
+		tablets.add(ts, ids("t-a"))
+		now := start
+		gf := newSteppedFetcher(newSource(tablets, &now), start)
+		wantPushed(t, mustFetch(t, gf), g1, g2)
+		now = ts
+		wantPushed(t, mustFetch(t, gf), ts)
+	})
 }
