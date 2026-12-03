@@ -9,6 +9,20 @@ import (
 	"github.com/gocql/gocql"
 )
 
+// ErrTableMigratedToTablets is returned by Reader.Run when a reader of several
+// tables finds that one of them was migrated from vnodes to tablets. Such a
+// reader reads only the vnode generations, and NewReader refuses it once one
+// of its tables uses tablets. Each of the tables has to be read by a Reader of
+// its own, which follows the table through its migration.
+//
+// These readers must not share a saved current generation: give each one
+// a ProgressManager of its own, for example a TableBackedProgressManager with
+// its own application name. To go on from where the stopped reader was, save
+// its current generation with StartGeneration in the ProgressManager of each
+// new reader before creating the reader. The new readers may then read again
+// some changes that the stopped reader had already read.
+var ErrTableMigratedToTablets = errors.New("a table read together with other tables was migrated from vnodes to tablets")
+
 // ErrGenerationBoundaryMissed is returned by Reader.Run when a generation of
 // a table that is or was being migrated from vnodes to tablets, or the table's
 // switch to tablets, became visible only after the reader had moved past its
@@ -286,4 +300,70 @@ func (gs *generationSourceHybrid) vnodeSource() (generationSource, error) {
 	}
 	gs.vnodes = vnodes
 	return vnodes, nil
+}
+
+// generationSourceVnodeTables reads the vnode generations for several tables.
+// It cannot follow a table into its tablet streams, so it stops the reader
+// once one of the tables is listed in system.cdc_timestamps.
+type generationSourceVnodeTables struct {
+	logger  Logger
+	vnodes  generationSource
+	tables  []string
+	lookups []generationSource
+	failing []bool
+	now     func() time.Time
+}
+
+func (gs *generationSourceVnodeTables) getGenerationTimes(consistency gocql.Consistency) ([]time.Time, error) {
+	if gs.failing == nil {
+		gs.failing = make([]bool, len(gs.lookups))
+	}
+	hold := false
+	for i, lookup := range gs.lookups {
+		rows, err := lookup.getGenerationTimes(consistency)
+		if err != nil {
+			if !gs.failing[i] {
+				gs.logger.Printf("cannot tell if %s was migrated to tablets, looking it up in %s failed: %s", gs.tables[i], timestampsTableForTablets, err)
+			}
+			gs.failing[i] = true
+			hold = hold || !isTableMissingError(err)
+			continue
+		}
+		gs.failing[i] = false
+		hold = true
+		if len(rows) > 0 {
+			return nil, &fatalSourceError{fmt.Errorf(
+				"%w: %s is listed in %s; read each of the tables with a Reader of its own, starting from the current generation of this one",
+				ErrTableMigratedToTablets, gs.tables[i], timestampsTableForTablets,
+			)}
+		}
+	}
+
+	times, err := gs.vnodes.getGenerationTimes(consistency)
+	if err != nil || !hold {
+		return times, err
+	}
+	// A table's switch may be pending: as in generationSourceHybrid, take a
+	// vnode generation only once it has started.
+	now := nowOr(gs.now)
+	var started []time.Time
+	for _, t := range times {
+		if !t.After(now) {
+			started = append(started, t)
+		}
+	}
+	return started, nil
+}
+
+func (gs *generationSourceVnodeTables) getGeneration(genTime time.Time, consistency gocql.Consistency) ([][]StreamID, error) {
+	return gs.vnodes.getGeneration(genTime, consistency)
+}
+
+func (gs *generationSourceVnodeTables) maybeUpgrade() (generationSource, error) {
+	vnodes, err := gs.vnodes.maybeUpgrade()
+	if err != nil {
+		return gs, err
+	}
+	gs.vnodes = vnodes
+	return gs, nil
 }

@@ -178,8 +178,13 @@ func TestNewGenerationSource(t *testing.T) {
 
 	t.Run("several tables on vnodes", func(t *testing.T) {
 		b := build([]string{"ks.a", "ks.b"}, false)
-		if b.err != nil || b.source != b.vnodes {
-			t.Fatalf("got %T, %v; want the vnode source", b.source, b.err)
+		guard, ok := b.source.(*generationSourceVnodeTables)
+		if b.err != nil || !ok {
+			t.Fatalf("got %T, %v; want the multi-table source", b.source, b.err)
+		}
+		if guard.vnodes != b.vnodes || !reflect.DeepEqual(guard.tables, []string{"ks.a", "ks.b"}) || len(guard.lookups) != 2 ||
+			guard.lookups[0] != b.tablets["ks.a"] || guard.lookups[1] != b.tablets["ks.b"] {
+			t.Fatalf("multi-table source %+v", guard)
 		}
 	})
 
@@ -811,4 +816,32 @@ func TestHybridSourceStartsAtStreamSetWithoutVnodeGenerations(t *testing.T) {
 			wantPushed(t, pushed, tc.want...)
 		})
 	}
+}
+
+func TestVnodeTablesSourceTakesGenerationsOnceStarted(t *testing.T) {
+	g1 := testBase
+	start := g1.Add(time.Minute)
+	g2 := start.Add(time.Minute)
+
+	newSource := func(lookupErr error) *generationSourceVnodeTables {
+		vnodes := newFakeTimeline()
+		vnodes.add(g1, ids("v1"))
+		vnodes.add(g2, ids("v2"))
+		a, b := newFakeTimeline(), newFakeTimeline()
+		a.setErr(lookupErr)
+		b.setErr(lookupErr)
+		return &generationSourceVnodeTables{
+			logger:  noLogger{},
+			vnodes:  vnodes,
+			tables:  []string{"ks.a", "ks.b"},
+			lookups: []generationSource{a, b},
+			now:     func() time.Time { return start },
+		}
+	}
+
+	gf := newSteppedFetcher(newSource(nil), start)
+	wantPushed(t, mustFetch(t, gf), g1)
+
+	gf = newSteppedFetcher(newSource(&mockRequestError{code: gocql.ErrCodeInvalid, message: "unconfigured table cdc_timestamps"}), start)
+	wantPushed(t, mustFetch(t, gf), g1, g2)
 }

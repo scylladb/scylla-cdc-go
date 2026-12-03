@@ -2,8 +2,10 @@ package scyllacdc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -451,5 +453,40 @@ func TestReaderStartsFromSwitchInsteadOfVnodeGenerationPastIt(t *testing.T) {
 	}
 	if first, ok := firstQueryAfter(log.snapshot(), -1); !ok || first != gocql.MinTimeUUID(ts) {
 		t.Errorf("tablet streams first read from %v, want T_s %v", first.Time(), ts)
+	}
+}
+
+func TestReaderOfSeveralTablesStopsWhenOneIsMigrated(t *testing.T) {
+	now := time.Now().Truncate(time.Millisecond)
+	g1 := now.Add(-time.Minute)
+	start := now.Add(-30 * time.Second)
+
+	vnodes := newFakeTimeline()
+	vnodes.add(g1, ids("v1"))
+	a, b := newFakeTimeline(), newFakeTimeline()
+	guard := &generationSourceVnodeTables{
+		logger:  noLogger{},
+		vnodes:  vnodes,
+		tables:  []string{"ks.a", "ks.b"},
+		lookups: []generationSource{a, b},
+	}
+	pm := &generationsProgressManager{}
+	log := &readerLog{}
+	reader := newMigrationTestReader([]string{"ks.a", "ks.b"}, guard, start, pm, log, time.Millisecond)
+	wait := runReader(t, reader)
+
+	waitFor(t, "the vnode generation to start", func() bool { return len(pm.startedGenerations()) == 1 })
+	b.add(epoch, ids("placeholder"))
+	err := wait()
+	if !errors.Is(err, ErrTableMigratedToTablets) || !strings.Contains(err.Error(), "ks.b") {
+		t.Fatalf("Run error = %v, want %v naming ks.b", err, ErrTableMigratedToTablets)
+	}
+	if started := pm.startedGenerations(); len(started) != 1 {
+		t.Fatalf("started generations %v, want only %v", started, g1)
+	}
+	for _, e := range log.snapshot() {
+		if e.kind == "create" && e.stream == "placeholder" {
+			t.Fatal("read the placeholder stream")
+		}
 	}
 }

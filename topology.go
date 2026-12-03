@@ -177,7 +177,23 @@ func newGenerationSource(
 		if anyUsesTablets {
 			return nil, errors.New("cannot use multiple tables when at least one of them uses tablets-based CDC")
 		}
-		return newVnodes()
+		vnodes, err := newVnodes()
+		if err != nil {
+			return nil, err
+		}
+		guard := &generationSourceVnodeTables{
+			logger: logger,
+			vnodes: vnodes,
+			tables: tableNames,
+		}
+		for _, tableName := range tableNames {
+			lookup, err := newTablets(tableName)
+			if err != nil {
+				return nil, err
+			}
+			guard.lookups = append(guard.lookups, lookup)
+		}
+		return guard, nil
 	}
 
 	tablets, err := newTablets(tableNames[0])
