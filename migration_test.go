@@ -100,6 +100,20 @@ type upgradingTimeline struct {
 
 func (u *upgradingTimeline) maybeUpgrade() (generationSource, error) { return u.next, nil }
 
+// failingGets fails the next n reads of stream sets.
+type failingGets struct {
+	*fakeTimeline
+	n int
+}
+
+func (f *failingGets) getGeneration(t time.Time, consistency gocql.Consistency) ([][]StreamID, error) {
+	if f.n > 0 {
+		f.n--
+		return nil, errors.New("operation timed out")
+	}
+	return f.fakeTimeline.getGeneration(t, consistency)
+}
+
 func wantStreams(t *testing.T, gen *generation, want ...[]StreamID) {
 	t.Helper()
 	if !reflect.DeepEqual(gen.streams, want) {
@@ -125,7 +139,7 @@ func TestNewGenerationSource(t *testing.T) {
 	}
 	build := func(tables []string, anyUsesTablets bool) *built {
 		b := &built{tablets: make(map[string]generationSource), vnodes: newFakeTimeline()}
-		b.source, b.err = newGenerationSource(noLogger{}, tables, anyUsesTablets,
+		b.source, b.err = newGenerationSource(noLogger{}, tables, testBase, anyUsesTablets,
 			func(table string) (generationSource, error) {
 				b.tablets[table] = newFakeTimeline()
 				return b.tablets[table], nil
@@ -143,7 +157,7 @@ func TestNewGenerationSource(t *testing.T) {
 		if b.err != nil || !ok {
 			t.Fatalf("got %T, %v; want the hybrid source", b.source, b.err)
 		}
-		if hybrid.startedOnTablets || hybrid.vnodes != b.vnodes || hybrid.tablets != b.tablets["ks.tbl"] || b.created != 1 {
+		if !hybrid.start.Equal(testBase) || hybrid.startedOnTablets || hybrid.vnodes != b.vnodes || hybrid.tablets != b.tablets["ks.tbl"] || b.created != 1 {
 			t.Fatalf("hybrid source %+v, %d vnode sources created", hybrid, b.created)
 		}
 	})
@@ -154,7 +168,7 @@ func TestNewGenerationSource(t *testing.T) {
 		if b.err != nil || !ok {
 			t.Fatalf("got %T, %v; want the hybrid source", b.source, b.err)
 		}
-		if !hybrid.startedOnTablets || hybrid.vnodes != nil || hybrid.tablets != b.tablets["ks.tbl"] || b.created != 0 {
+		if !hybrid.start.Equal(testBase) || !hybrid.startedOnTablets || hybrid.vnodes != nil || hybrid.tablets != b.tablets["ks.tbl"] || b.created != 0 {
 			t.Fatalf("hybrid source %+v, %d vnode sources created", hybrid, b.created)
 		}
 		if vnodes, err := hybrid.vnodeSource(); err != nil || vnodes != b.vnodes || b.created != 1 {
@@ -692,4 +706,109 @@ func TestHybridSourceIgnoresVnodeFailuresPastSwitch(t *testing.T) {
 	vnodes.setErr(errors.New("operation timed out"))
 	tablets.add(t2, ids("t2-a"))
 	wantPushed(t, mustFetch(t, gf), t2)
+}
+
+func TestHybridSourceRewindsStartAtVnodeGenerationPastSwitch(t *testing.T) {
+	g1 := testBase
+	ts := g1.Add(10 * time.Minute)
+	t2 := ts.Add(5 * time.Minute)
+	// Taken before the switch was visible, and saved as the current generation.
+	gPast := ts.Add(10 * time.Minute)
+	t3 := gPast.Add(10 * time.Minute)
+
+	newSource := func(start time.Time) (*fakeTimeline, *generationSourceHybrid) {
+		vnodes := newFakeTimeline()
+		vnodes.add(g1, ids("v1"))
+		vnodes.add(gPast, ids("v2"))
+		tablets := newFakeTimeline()
+		tablets.add(epoch, ids("placeholder"))
+		tablets.add(ts, ids("t-a"))
+		tablets.add(t2, ids("t2-a"))
+		tablets.add(t3, ids("t3-a"))
+		return tablets, &generationSourceHybrid{
+			logger: noLogger{}, table: "ks.tbl", start: start,
+			tablets: tablets, startedOnTablets: true,
+			newVnodes: func() (generationSource, error) { return vnodes, nil },
+			now:       func() time.Time { return t3.Add(time.Hour) },
+		}
+	}
+
+	t.Run("start at a vnode generation past the switch", func(t *testing.T) {
+		_, hybrid := newSource(gPast)
+		pushed := mustFetch(t, newSteppedFetcher(hybrid, gPast))
+		wantPushed(t, pushed, ts, t2, t3)
+		if !pushed[0].fromStart || pushed[1].fromStart || pushed[2].fromStart {
+			t.Fatalf("read from their start: %v, %v, %v; want only T_s", pushed[0].fromStart, pushed[1].fromStart, pushed[2].fromStart)
+		}
+	})
+
+	t.Run("other starts", func(t *testing.T) {
+		for _, start := range []time.Time{t2, gPast.Add(time.Second)} {
+			_, hybrid := newSource(start)
+			pushed := mustFetch(t, newSteppedFetcher(hybrid, start))
+			wantPushed(t, pushed, t2, t3)
+			if pushed[0].fromStart {
+				t.Fatalf("start %v: moved back to %v", start, t2)
+			}
+		}
+	})
+
+	t.Run("switch hidden by a lagging lookup after a failed push", func(t *testing.T) {
+		tablets, hybrid := newSource(gPast)
+		tablets.remove(t2)
+		tablets.remove(t3)
+		flaky := &failingGets{fakeTimeline: tablets, n: 1}
+		hybrid.tablets = flaky
+		gf := newSteppedFetcher(hybrid, gPast)
+		if pushed, failed := fetchRound(gf); !failed || len(pushed) != 0 {
+			t.Fatalf("round failed=%v, pushed %v; want a failed round", failed, startTimes(pushed))
+		}
+
+		tablets.remove(ts)
+		pushed := mustFetch(t, gf)
+		wantPushed(t, pushed, g1)
+		if pushed[0].fromStart {
+			t.Fatalf("read %v from its start, before the saved generation", g1)
+		}
+		tablets.add(ts, ids("t-a"))
+		wantPushed(t, mustFetch(t, gf), ts)
+	})
+}
+
+func TestHybridSourceStartsAtStreamSetWithoutVnodeGenerations(t *testing.T) {
+	g1 := testBase
+	ts := g1.Add(10 * time.Minute)
+	t2 := ts.Add(10 * time.Minute)
+
+	for _, tc := range []struct {
+		name  string
+		start time.Time
+		want  []time.Time
+	}{
+		{"at the switch", ts, []time.Time{ts, t2}},
+		{"at a later stream set", t2, []time.Time{t2}},
+		{"before the switch", ts.Add(-time.Minute), nil},
+		{"between stream sets", ts.Add(time.Minute), nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vnodes := newFakeTimeline()
+			vnodes.add(g1, ids("v1"))
+			vnodes.setErr(errors.New("operation timed out"))
+			tablets := newFakeTimeline()
+			tablets.add(epoch, ids("placeholder"))
+			tablets.add(ts, ids("t-a"))
+			tablets.add(t2, ids("t2-a"))
+			hybrid := &generationSourceHybrid{
+				logger: noLogger{}, table: "ks.tbl", start: tc.start,
+				tablets: tablets, startedOnTablets: true,
+				newVnodes: func() (generationSource, error) { return vnodes, nil },
+				now:       func() time.Time { return t2.Add(time.Hour) },
+			}
+			pushed, failed := fetchRound(newSteppedFetcher(hybrid, tc.start))
+			if failed != (tc.want == nil) {
+				t.Fatalf("round failed=%v, pushed %v", failed, startTimes(pushed))
+			}
+			wantPushed(t, pushed, tc.want...)
+		})
+	}
 }

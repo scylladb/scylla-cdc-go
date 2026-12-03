@@ -41,6 +41,8 @@ const (
 type generation struct {
 	startTime time.Time
 	streams   [][]StreamID
+	// Read from startTime even if the reader was asked to start later.
+	fromStart bool
 }
 
 // StreamID represents an ID of a stream from a CDC log (cdc$time column).
@@ -71,6 +73,8 @@ type generationFetcher struct {
 	logger   Logger
 
 	pushedFirst bool
+	// The start the source moved the reader back to, until the first push.
+	rewoundTo time.Time
 
 	generationCh chan *generation
 	refreshCh    chan struct{}
@@ -96,6 +100,12 @@ type fatalSourceError struct{ err error }
 func (e *fatalSourceError) Error() string { return e.err.Error() }
 func (e *fatalSourceError) Unwrap() error { return e.err }
 
+// startRewinder is a generation source that can find, from the generation
+// times it fetched, that the reader has to start earlier than it was asked to.
+type startRewinder interface {
+	rewoundStart() (time.Time, bool)
+}
+
 func newGenerationFetcher(
 	session *gocql.Session,
 	startFrom time.Time,
@@ -104,7 +114,7 @@ func newGenerationFetcher(
 	fetchPeriod time.Duration,
 	maxFetchPeriod time.Duration,
 ) (*generationFetcher, error) {
-	source, err := chooseGenerationSource(session, logger, tableNames)
+	source, err := chooseGenerationSource(session, logger, tableNames, startFrom)
 	if err != nil {
 		return nil, fmt.Errorf("failed to detect version of the generation tables used by the cluster: %v", err)
 	}
@@ -135,7 +145,7 @@ func newGenerationFetcher(
 	return gf, nil
 }
 
-func chooseGenerationSource(session *gocql.Session, logger Logger, tableNames []string) (generationSource, error) {
+func chooseGenerationSource(session *gocql.Session, logger Logger, tableNames []string, startFrom time.Time) (generationSource, error) {
 	anyUsesTablets := false
 	for _, tableName := range tableNames {
 		tableUsesTablets, err := usesTablets(session, tableName)
@@ -145,7 +155,7 @@ func chooseGenerationSource(session *gocql.Session, logger Logger, tableNames []
 		anyUsesTablets = anyUsesTablets || tableUsesTablets
 	}
 
-	return newGenerationSource(logger, tableNames, anyUsesTablets,
+	return newGenerationSource(logger, tableNames, startFrom, anyUsesTablets,
 		func(tableName string) (generationSource, error) {
 			return newGenerationSourceTablets(session, logger, tableName)
 		},
@@ -158,6 +168,7 @@ func chooseGenerationSource(session *gocql.Session, logger Logger, tableNames []
 func newGenerationSource(
 	logger Logger,
 	tableNames []string,
+	startFrom time.Time,
 	anyUsesTablets bool,
 	newTablets func(tableName string) (generationSource, error),
 	newVnodes func() (generationSource, error),
@@ -176,6 +187,7 @@ func newGenerationSource(
 	hybrid := &generationSourceHybrid{
 		logger:           logger,
 		table:            tableNames[0],
+		start:            startFrom,
 		tablets:          tablets,
 		startedOnTablets: anyUsesTablets,
 	}
@@ -315,6 +327,13 @@ func (gf *generationFetcher) tryFetchGenerations() (failed bool) {
 	}
 	sort.Sort(timeList(times))
 
+	if rewinder, ok := gf.source.(startRewinder); ok && !gf.pushedFirst {
+		if start, ok := rewinder.rewoundStart(); ok && start.Before(gf.lastTime) {
+			gf.lastTime = start
+			gf.rewoundTo = start
+		}
+	}
+
 	fetchAndPush := func(t time.Time) (shouldBreak bool) {
 		streams, err := gf.source.getGeneration(t, consistency)
 		if err != nil {
@@ -322,10 +341,11 @@ func (gf *generationFetcher) tryFetchGenerations() (failed bool) {
 			failed = true
 			return true
 		}
-		gen := &generation{t, streams}
+		gen := &generation{startTime: t, streams: streams, fromStart: t.Equal(gf.rewoundTo)}
 		if shouldStop := gf.pushGeneration(gen); shouldStop {
 			return true
 		}
+		gf.rewoundTo = time.Time{}
 		return false
 	}
 

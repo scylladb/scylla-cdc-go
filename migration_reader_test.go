@@ -412,3 +412,44 @@ func TestReaderRestartedFromLateGenerationSavedAsCurrent(t *testing.T) {
 		}
 	}
 }
+
+func TestReaderStartsFromSwitchInsteadOfVnodeGenerationPastIt(t *testing.T) {
+	now := time.Now().Truncate(time.Millisecond)
+	g1 := now.Add(-5 * time.Minute)
+	ts := now.Add(-3 * time.Minute)
+	gPast := now.Add(-2 * time.Minute)
+
+	vnodes := newFakeTimeline()
+	vnodes.add(g1, ids("v1"))
+	vnodes.add(gPast, ids("v2"))
+	tablets := newFakeTimeline()
+	tablets.add(epoch, ids("placeholder"))
+	tablets.add(ts, ids("t-a"))
+	hybrid := &generationSourceHybrid{
+		logger: noLogger{}, table: "ks.tbl",
+		tablets: tablets, startedOnTablets: true,
+		newVnodes: func() (generationSource, error) { return vnodes, nil },
+	}
+
+	// Saved by a reader that took gPast before the switch was visible.
+	pm := &generationsProgressManager{current: gPast}
+	readFrom, err := determineStartTimestamp(context.Background(), &ReaderConfig{ProgressManager: pm, Logger: noLogger{}})
+	if err != nil || !readFrom.Equal(gPast) {
+		t.Fatalf("start = %v, %v; want the saved generation %v", readFrom, err, gPast)
+	}
+	hybrid.start = readFrom
+
+	log := &readerLog{}
+	reader := newMigrationTestReader([]string{"ks.tbl"}, hybrid, readFrom, pm, log, time.Millisecond)
+	pm.onStart = func(time.Time) { reader.StopAt(now.Add(-time.Minute)) }
+	if err := runReader(t, reader)(); err != nil {
+		t.Fatalf("Run error = %v", err)
+	}
+
+	if started := pm.startedGenerations(); len(started) != 1 || !started[0].Equal(ts) {
+		t.Fatalf("started generations %v, want only T_s %v", started, ts)
+	}
+	if first, ok := firstQueryAfter(log.snapshot(), -1); !ok || first != gocql.MinTimeUUID(ts) {
+		t.Errorf("tablet streams first read from %v, want T_s %v", first.Time(), ts)
+	}
+}

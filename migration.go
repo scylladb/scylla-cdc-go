@@ -15,8 +15,9 @@ import (
 // start. The reader stops instead of skipping the changes after it. The error
 // names the boundary.
 //
-// A reader started again from its saved progress does not read these changes
-// either: save the boundary as the current generation, with
+// If the boundary is the switch, a reader started again from the saved
+// progress reads the table's changes from the switch on. Otherwise, it does
+// not: save the boundary as the current generation, with
 // ProgressManager.StartGeneration, before starting the reader again.
 var ErrGenerationBoundaryMissed = errors.New("a generation became visible after the reader had moved past its start")
 
@@ -35,6 +36,8 @@ func isEpoch(t time.Time) bool {
 type generationSourceHybrid struct {
 	logger Logger
 	table  string
+	// Where the reader starts.
+	start time.Time
 
 	// Lists the table's timestamps and reads its tablet stream sets.
 	tablets generationSource
@@ -57,6 +60,9 @@ type generationSourceHybrid struct {
 	noTimestampsTable bool
 
 	now func() time.Time
+
+	// The vnode generations read in the last fetch round.
+	vnodeTimes []time.Time
 
 	// The boundaries handed out to the fetcher.
 	fetched          map[int64]bool
@@ -107,14 +113,16 @@ func (gs *generationSourceHybrid) getGenerationTimes(consistency gocql.Consisten
 	holdTablets := gs.hasVnodeEra() && now.Before(gs.switchTime)
 
 	var times []time.Time
+	gs.vnodeTimes = nil
 	if gs.hasVnodeEra() {
 		vnodeTimes, err := gs.vnodeGenerationTimes(consistency)
 		if err != nil {
-			if !gs.isTabletEra(gs.lastFetched) {
+			if !gs.pastVnodeEra(tabletTimes) {
 				return nil, err
 			}
 			gs.logger.Printf("reading only the tablet streams of %s, which is past its switch to tablets: reading the vnode generations failed: %s", gs.table, err)
 		}
+		gs.vnodeTimes = vnodeTimes
 		for _, t := range vnodeTimes {
 			if !gs.isTabletEra(t) && (!holdVnodes || !t.After(now)) {
 				times = append(times, t)
@@ -143,8 +151,9 @@ func (gs *generationSourceHybrid) checkNonePassed(times []time.Time) error {
 	}
 	if gs.isTabletEra(gs.lastFetchedVnode) {
 		return &fatalSourceError{fmt.Errorf(
-			"%w: the switch of %s to tablets at %v became visible only after the reader took the vnode generation starting at %v; to read the changes from the switch on, save %v as the current generation and start the reader again",
-			ErrGenerationBoundaryMissed, gs.table, gs.switchTime, gs.lastFetchedVnode, gs.switchTime)}
+			"%w: the switch of %s to tablets at %v became visible only after the reader took the vnode generation starting at %v; start the reader again to read the changes from the switch on",
+			ErrGenerationBoundaryMissed, gs.table, gs.switchTime, gs.lastFetchedVnode,
+		)}
 	}
 	for _, t := range times {
 		if t.After(gs.firstFetched) && t.Before(gs.lastFetched) && !gs.fetched[t.UnixNano()] {
@@ -155,6 +164,35 @@ func (gs *generationSourceHybrid) checkNonePassed(times []time.Time) error {
 		}
 	}
 	return nil
+}
+
+// pastVnodeEra tells if the reader no longer needs the vnode generations: it
+// took the switch or a later stream set of the table, or starts at one.
+func (gs *generationSourceHybrid) pastVnodeEra(tabletTimes []time.Time) bool {
+	if !gs.lastFetched.IsZero() {
+		return gs.isTabletEra(gs.lastFetched)
+	}
+	for _, t := range tabletTimes {
+		if t.Equal(gs.start) {
+			return true
+		}
+	}
+	return false
+}
+
+// rewoundStart moves a start at a vnode generation past the switch back to
+// the switch.
+func (gs *generationSourceHybrid) rewoundStart() (time.Time, bool) {
+	if !gs.isTabletEra(gs.start) {
+		return time.Time{}, false
+	}
+	for _, t := range gs.vnodeTimes {
+		if t.Equal(gs.start) {
+			gs.logger.Printf("reading %s from its switch to tablets at %v: the saved generation, the vnode generation starting at %v, is past the switch", gs.table, gs.switchTime, gs.start)
+			return gs.switchTime, true
+		}
+	}
+	return time.Time{}, false
 }
 
 // observe records a lookup of the table's timestamps and returns them sorted,
