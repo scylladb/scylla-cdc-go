@@ -41,6 +41,8 @@ const (
 type generation struct {
 	startTime time.Time
 	streams   [][]StreamID
+	// Read from startTime even if the reader was asked to start later.
+	fromStart bool
 }
 
 // StreamID represents an ID of a stream from a CDC log (cdc$time column).
@@ -71,6 +73,8 @@ type generationFetcher struct {
 	logger   Logger
 
 	pushedFirst bool
+	// The start the source moved the reader back to, until the first push.
+	rewoundTo time.Time
 
 	generationCh chan *generation
 	refreshCh    chan struct{}
@@ -80,10 +84,26 @@ type generationFetcher struct {
 
 	consecutiveFetchFailures int
 
+	// Set when the source cannot go on without skipping changes; ends Run.
+	fatalErr error
+
 	fetchPeriod    time.Duration
 	maxFetchPeriod time.Duration
 
 	clusterSizeFunc func() (int, error)
+}
+
+// fatalSourceError is returned by a generation source that cannot go on
+// without skipping changes. It stops the generation fetcher and the reader.
+type fatalSourceError struct{ err error }
+
+func (e *fatalSourceError) Error() string { return e.err.Error() }
+func (e *fatalSourceError) Unwrap() error { return e.err }
+
+// startRewinder is a generation source that can find, from the generation
+// times it fetched, that the reader has to start earlier than it was asked to.
+type startRewinder interface {
+	rewoundStart() (time.Time, bool)
 }
 
 func newGenerationFetcher(
@@ -94,7 +114,7 @@ func newGenerationFetcher(
 	fetchPeriod time.Duration,
 	maxFetchPeriod time.Duration,
 ) (*generationFetcher, error) {
-	source, err := chooseGenerationSource(session, logger, tableNames)
+	source, err := chooseGenerationSource(session, logger, tableNames, startFrom)
 	if err != nil {
 		return nil, fmt.Errorf("failed to detect version of the generation tables used by the cluster: %v", err)
 	}
@@ -125,7 +145,7 @@ func newGenerationFetcher(
 	return gf, nil
 }
 
-func chooseGenerationSource(session *gocql.Session, logger Logger, tableNames []string) (generationSource, error) {
+func chooseGenerationSource(session *gocql.Session, logger Logger, tableNames []string, startFrom time.Time) (generationSource, error) {
 	anyUsesTablets := false
 	for _, tableName := range tableNames {
 		tableUsesTablets, err := usesTablets(session, tableName)
@@ -135,24 +155,80 @@ func chooseGenerationSource(session *gocql.Session, logger Logger, tableNames []
 		anyUsesTablets = anyUsesTablets || tableUsesTablets
 	}
 
-	if anyUsesTablets {
-		if len(tableNames) > 1 {
+	return newGenerationSource(logger, tableNames, startFrom, anyUsesTablets,
+		func(tableName string) (generationSource, error) {
+			return newGenerationSourceTablets(session, logger, tableName)
+		},
+		func() (generationSource, error) {
+			return chooseVnodeGenerationSource(session, logger)
+		},
+	)
+}
+
+func newGenerationSource(
+	logger Logger,
+	tableNames []string,
+	startFrom time.Time,
+	anyUsesTablets bool,
+	newTablets func(tableName string) (generationSource, error),
+	newVnodes func() (generationSource, error),
+) (generationSource, error) {
+	if len(tableNames) > 1 {
+		if anyUsesTablets {
 			return nil, errors.New("cannot use multiple tables when at least one of them uses tablets-based CDC")
 		}
-		decomposed := strings.SplitN(tableNames[0], ".", 2)
-		if len(decomposed) < 2 {
-			return nil, errors.New("unqualified table name passed to chooseGenerationSource")
+		vnodes, err := newVnodes()
+		if err != nil {
+			return nil, err
 		}
-		keyspace := decomposed[0]
-		table := decomposed[1]
-		return &generationSourceTablets{
-			session:   session,
-			logger:    logger,
-			keyspace:  keyspace,
-			tableName: table,
-		}, nil
+		guard := &generationSourceVnodeTables{
+			logger: logger,
+			vnodes: vnodes,
+			tables: tableNames,
+		}
+		for _, tableName := range tableNames {
+			lookup, err := newTablets(tableName)
+			if err != nil {
+				return nil, err
+			}
+			guard.lookups = append(guard.lookups, lookup)
+		}
+		return guard, nil
 	}
 
+	tablets, err := newTablets(tableNames[0])
+	if err != nil {
+		return nil, err
+	}
+	hybrid := &generationSourceHybrid{
+		logger:           logger,
+		table:            tableNames[0],
+		start:            startFrom,
+		tablets:          tablets,
+		startedOnTablets: anyUsesTablets,
+	}
+	if anyUsesTablets {
+		hybrid.newVnodes = newVnodes
+	} else if hybrid.vnodes, err = newVnodes(); err != nil {
+		return nil, err
+	}
+	return hybrid, nil
+}
+
+func newGenerationSourceTablets(session *gocql.Session, logger Logger, tableName string) (generationSource, error) {
+	decomposed := strings.SplitN(tableName, ".", 2)
+	if len(decomposed) < 2 {
+		return nil, errors.New("unqualified table name passed to chooseGenerationSource")
+	}
+	return &generationSourceTablets{
+		session:   session,
+		logger:    logger,
+		keyspace:  decomposed[0],
+		tableName: decomposed[1],
+	}, nil
+}
+
+func chooseVnodeGenerationSource(session *gocql.Session, logger Logger) (generationSource, error) {
 	hasPre4_4, err := isTableInSchema(session, generationsTableNamePre4_4)
 	if err != nil {
 		return nil, err
@@ -196,6 +272,10 @@ func (gf *generationFetcher) Run(ctx context.Context) error {
 outer:
 	for {
 		failed := gf.tryFetchGenerations()
+		if gf.fatalErr != nil {
+			l.Printf("stopping generation fetcher: %s", gf.fatalErr)
+			return gf.fatalErr
+		}
 
 		var waitDuration time.Duration
 		if failed {
@@ -254,10 +334,21 @@ func (gf *generationFetcher) tryFetchGenerations() (failed bool) {
 	// Fetch some generation times
 	times, err := gf.source.getGenerationTimes(consistency)
 	if err != nil {
+		var fatal *fatalSourceError
+		if errors.As(err, &fatal) {
+			gf.fatalErr = fatal.err
+		}
 		gf.logger.Printf("an error occurred while fetching generation times: %s", err)
 		return true
 	}
 	sort.Sort(timeList(times))
+
+	if rewinder, ok := gf.source.(startRewinder); ok && !gf.pushedFirst {
+		if start, ok := rewinder.rewoundStart(); ok && start.Before(gf.lastTime) {
+			gf.lastTime = start
+			gf.rewoundTo = start
+		}
+	}
 
 	fetchAndPush := func(t time.Time) (shouldBreak bool) {
 		streams, err := gf.source.getGeneration(t, consistency)
@@ -266,10 +357,11 @@ func (gf *generationFetcher) tryFetchGenerations() (failed bool) {
 			failed = true
 			return true
 		}
-		gen := &generation{t, streams}
+		gen := &generation{startTime: t, streams: streams, fromStart: t.Equal(gf.rewoundTo)}
 		if shouldStop := gf.pushGeneration(gen); shouldStop {
 			return true
 		}
+		gf.rewoundTo = time.Time{}
 		return false
 	}
 
@@ -310,7 +402,9 @@ func (gf *generationFetcher) tryFetchGenerations() (failed bool) {
 		prevTime = t
 	}
 
-	_ = maybePushFirst()
+	if len(times) > 0 {
+		_ = maybePushFirst()
+	}
 	return failed
 }
 
