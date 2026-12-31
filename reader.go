@@ -337,7 +337,7 @@ func (r *Reader) Run(ctx context.Context) error {
 			return err
 		}
 
-		if r.readFrom.Before(gen.startTime) {
+		if r.readFrom.Before(gen.startTime) || gen.fromStart {
 			r.readFrom = gen.startTime
 		}
 
